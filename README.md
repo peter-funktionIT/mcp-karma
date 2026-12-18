@@ -192,7 +192,10 @@ The following tools are available for Claude to use:
 | `list_suppressed_alerts` | Show silenced/inhibited | "What alerts are suppressed?" |
 | `get_alerts_by_state` | Filter by state (active/suppressed/all) | "Show all suppressed alerts" |
 | `search_alerts` | Search alerts by name pattern | "Find all OOM alerts" |
-| `silence_alert` | Create alert silence | "Silence KubePodCrashLooping for 2h" |
+| `create_silence` | Create a silence (max 7 days) | "Silence KubePodCrashLooping in eu-prod-1 for 2h" |
+| `delete_silence` | Expire a silence early | "Expire silence abcdef12 in eu-prod-1" |
+
+`create_silence` and `delete_silence` change the Alertmanager through Karma's own proxy (the relative `uri` Karma reports for each Alertmanager), so they need no extra configuration beyond `KARMA_URL`. They write nothing and return an explanatory error when Karma reports the Alertmanager as read-only, does not proxy it, rejects the request (for example 401/403), or when the name matches more than one Alertmanager. Set `KARMA_SILENCE_WRITES=off` to make both tools refuse to change anything. The HTTP server has no authentication, so its `POST /silences` and `DELETE /silences` answer 403 unless `KARMA_SILENCE_WRITES=on` is set (Helm: `config.silenceWrites: "on"`).
 
 `list_alerts`, `get_alerts_summary`, `get_alert_details`, `get_alert_details_multi_cluster`, `list_active_alerts`, `list_suppressed_alerts`, `get_alerts_by_state` and `list_silences` accept an optional `label_name` and `label_value` (for example `team` and `platform`) to limit the result to one label. `list_silences` keeps the silences whose matchers select that label, including regex matchers. The filter works over stdio and over the HTTP server (`tools/list`, `tools/call`, `/mcp/tools/{name}` and `/mcp/execute`), and `GET /silences` takes `label_name` and `label_value` as query parameters.
 

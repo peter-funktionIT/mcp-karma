@@ -8,10 +8,14 @@ import httpx
 import pytest
 
 from karma_mcp.server import (
+    alertmanager_write_base,
     apply_label_filter,
     check_karma,
+    create_silence,
+    delete_silence,
     extract_alert_metadata,
     filter_alerts_by_label,
+    find_alertmanager_upstream,
     get_alert_details,
     get_alert_details_multi_cluster,
     get_alerts_by_state,
@@ -23,6 +27,8 @@ from karma_mcp.server import (
     list_clusters,
     list_silences,
     list_suppressed_alerts,
+    parse_silence_duration,
+    parse_silence_matchers,
     resolve_severity,
     search_alerts_by_container,
 )
@@ -1956,3 +1962,421 @@ class TestLabelFilterWithTruncation:
         kept = result["grids"][0]["alertGroups"][0]
         assert kept["alerts"] == []
         assert kept["totalAlerts"] == 5
+
+
+KARMA_BASE = "https://karma.test"
+SILENCE_ID = "abcdef12-1111-2222-3333-444444444444"
+
+
+def _upstream(name, cluster=None, uri=None, readonly=False):
+    return {
+        "name": name,
+        "cluster": cluster or name,
+        "uri": uri if uri is not None else f"./proxy/alertmanager/{name}",
+        "readonly": readonly,
+    }
+
+
+def _silence_karma_data(upstreams=None):
+    return {
+        "upstreams": {
+            "instances": upstreams or [_upstream("eu-prod-1"), _upstream("us-prod-1")]
+        },
+        "silences": {
+            "eu-prod-1": {
+                SILENCE_ID: {"comment": "planned work", "createdBy": "ops"},
+                "abcdef12-0000-0000-0000-000000000000": {},
+                "aaaaaaaa-1111-2222-3333-444444444444": {},
+            }
+        },
+    }
+
+
+class _SilenceClient:
+    """Fake Karma: serves alerts.json and records every write."""
+
+    def __init__(self, data, write_status=200, write_json=None):
+        self.data = data
+        self.write_status = write_status
+        self.write_json = {"silenceID": "new-id"} if write_json is None else write_json
+        self.calls = []
+
+    async def post(self, url, json=None, **kwargs):
+        self.calls.append(("POST", url, json))
+        if url.endswith("/alerts.json"):
+            return httpx.Response(200, json=self.data)
+        return httpx.Response(self.write_status, json=self.write_json)
+
+    async def delete(self, url, **kwargs):
+        self.calls.append(("DELETE", url, None))
+        return httpx.Response(self.write_status, text="")
+
+    @property
+    def writes(self):
+        return [c for c in self.calls if not c[1].endswith("/alerts.json")]
+
+
+async def _silence_call(tool, client, monkeypatch, **kwargs):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_client():
+        yield client
+
+    monkeypatch.setattr("karma_mcp.server.karma_client", fake_client)
+    monkeypatch.setattr("karma_mcp.server.KARMA_URL", KARMA_BASE)
+    return await tool(**kwargs)
+
+
+class TestSilenceInputParsing:
+    @pytest.mark.parametrize(
+        ("text", "minutes"), [("30m", 30), ("2h", 120), ("1d", 1440), (" 2H ", 120)]
+    )
+    def test_duration(self, text, minutes):
+        assert parse_silence_duration(text).total_seconds() == minutes * 60
+
+    @pytest.mark.parametrize(
+        "text", ["", "2", "h", "0m", "8d", "169h", "-1h", "1w", "99999999999999d"]
+    )
+    def test_bad_duration_is_an_error_message(self, text):
+        assert isinstance(parse_silence_duration(text), str)
+
+    def test_matchers(self):
+        assert parse_silence_matchers("team=platform, namespace = x") == [
+            {"name": "team", "value": "platform", "isRegex": False, "isEqual": True},
+            {"name": "namespace", "value": "x", "isRegex": False, "isEqual": True},
+        ]
+        assert parse_silence_matchers("") == []
+
+    @pytest.mark.parametrize("text", ["team", "=x", "team=", "a!=b", "a=~b.*", "a=b,c"])
+    def test_malformed_matcher_is_rejected_not_dropped(self, text):
+        assert isinstance(parse_silence_matchers(text), str)
+
+
+class TestFindAlertmanagerUpstream:
+    upstreams = [
+        _upstream("eu-prod-1"),
+        _upstream("eu-prod-2"),
+        _upstream("am-a", cluster="ha"),
+        _upstream("am-b", cluster="ha"),
+    ]
+
+    def test_exact_name_wins_over_substring(self):
+        found, error = find_alertmanager_upstream(self.upstreams, "eu-prod-1")
+        assert error is None and found["name"] == "eu-prod-1"
+
+    def test_unique_substring(self):
+        found, _ = find_alertmanager_upstream(self.upstreams, "prod-2")
+        assert found["name"] == "eu-prod-2"
+
+    def test_shared_cluster_name_is_ambiguous(self):
+        found, error = find_alertmanager_upstream(self.upstreams, "ha")
+        assert found is None
+        assert "am-a" in error and "am-b" in error
+
+    def test_ambiguous_substring(self):
+        found, error = find_alertmanager_upstream(self.upstreams, "eu-prod")
+        assert found is None and "eu-prod-1" in error
+
+    def test_unknown_and_empty(self):
+        assert find_alertmanager_upstream(self.upstreams, "nope")[0] is None
+        assert find_alertmanager_upstream(self.upstreams, " ")[0] is None
+
+
+class TestAlertmanagerWriteBase:
+    def test_relative_uri_goes_through_karma(self, monkeypatch):
+        monkeypatch.setattr("karma_mcp.server.KARMA_URL", "https://h.test/karma/")
+        base, error = alertmanager_write_base(_upstream("a1"))
+        assert error is None
+        assert base == "https://h.test/karma/proxy/alertmanager/a1"
+
+    def test_absolute_uri_is_never_written_to(self):
+        base, error = alertmanager_write_base(
+            _upstream("a1", uri="http://am.internal:9093")
+        )
+        assert base is None and "does not proxy" in error
+
+    def test_readonly_upstream(self):
+        base, error = alertmanager_write_base(_upstream("a1", readonly=True))
+        assert base is None and "read-only" in error
+
+    @pytest.mark.parametrize(
+        "uri",
+        ["//evil/x", "./../x", "proxy/..", "/abs/path", "./proxy/a?x=1", "./p#f"],
+    )
+    @pytest.mark.parametrize("karma_url", ["https://h.test/karma", "https://h.test"])
+    def test_uri_outside_karma_is_never_written_to(self, monkeypatch, uri, karma_url):
+        monkeypatch.setattr("karma_mcp.server.KARMA_URL", karma_url)
+        base, error = alertmanager_write_base(_upstream("a1", uri=uri))
+        assert base is None and "does not proxy" in error
+
+
+class TestCreateSilence:
+    @pytest.mark.asyncio
+    async def test_creates_through_the_karma_proxy(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            create_silence,
+            client,
+            monkeypatch,
+            cluster="eu-prod-1",
+            alertname="DiskFull",
+            duration="30m",
+            comment="maintenance",
+            matchers="namespace=db",
+        )
+
+        assert "Silence created in eu-prod-1" in result
+        assert "new-id" in result
+        [(method, url, body)] = client.writes
+        assert method == "POST"
+        assert url == f"{KARMA_BASE}/proxy/alertmanager/eu-prod-1/api/v2/silences"
+        assert [m["name"] for m in body["matchers"]] == ["alertname", "namespace"]
+        assert body["matchers"][0]["value"] == "DiskFull"
+        assert body["createdBy"] == "karma-mcp"
+        assert body["comment"] == "maintenance"
+        assert body["startsAt"].endswith("Z") and body["endsAt"].endswith("Z")
+
+    @pytest.mark.asyncio
+    async def test_off_switch_does_nothing(self, monkeypatch):
+        monkeypatch.setenv("KARMA_SILENCE_WRITES", "off")
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            create_silence, client, monkeypatch, cluster="eu-prod-1", alertname="X"
+        )
+        assert "disabled" in result
+        assert client.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"duration": "9d"},
+            {"matchers": "broken"},
+            {"alertname": " "},
+        ],
+    )
+    async def test_invalid_input_is_rejected_before_any_request(
+        self, monkeypatch, kwargs
+    ):
+        client = _SilenceClient(_silence_karma_data())
+        args = {"cluster": "eu-prod-1", "alertname": "DiskFull", **kwargs}
+        await _silence_call(create_silence, client, monkeypatch, **args)
+        assert client.calls == []
+
+    @pytest.mark.asyncio
+    async def test_readonly_and_unproxied_upstreams_are_not_written(self, monkeypatch):
+        for upstream in (
+            _upstream("am1", readonly=True),
+            _upstream("am1", uri="http://am.internal:9093"),
+        ):
+            client = _SilenceClient(_silence_karma_data([upstream]))
+            result = await _silence_call(
+                create_silence, client, monkeypatch, cluster="am1", alertname="X"
+            )
+            assert "Silence created" not in result
+            assert client.writes == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [401, 403, 404, 405, 500])
+    async def test_failure_says_nothing_was_changed(self, monkeypatch, status):
+        client = _SilenceClient(_silence_karma_data(), write_status=status)
+        result = await _silence_call(
+            create_silence, client, monkeypatch, cluster="eu-prod-1", alertname="X"
+        )
+        assert f"Karma answered {status}" in result
+        assert "Nothing was changed" in result
+        assert "Silence created" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("write_json", [{}, [], "ok"])
+    async def test_answer_without_silence_id_is_not_a_success(
+        self, monkeypatch, write_json
+    ):
+        client = _SilenceClient(_silence_karma_data(), write_json=write_json)
+        result = await _silence_call(
+            create_silence, client, monkeypatch, cluster="eu-prod-1", alertname="X"
+        )
+        assert "Silence created" not in result
+        assert "without a silence ID" in result
+
+    @pytest.mark.asyncio
+    async def test_timeout_on_write_says_outcome_is_unknown(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+
+        async def timeout(url, json=None, **kwargs):
+            if url.endswith("/alerts.json"):
+                return httpx.Response(200, json=client.data)
+            raise httpx.ReadTimeout("timed out")
+
+        client.post = timeout
+        result = await _silence_call(
+            create_silence, client, monkeypatch, cluster="eu-prod-1", alertname="X"
+        )
+        assert "may or may not have been created" in result
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_cluster_writes_nothing(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            create_silence, client, monkeypatch, cluster="prod-1", alertname="X"
+        )
+        assert "matches several Alertmanagers" in result
+        assert client.writes == []
+
+
+class TestDeleteSilence:
+    @pytest.mark.asyncio
+    async def test_expires_by_unique_prefix_through_the_proxy(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id="abcdef12-11",
+            cluster="eu-prod-1",
+        )
+
+        assert "Silence expired" in result and SILENCE_ID in result
+        assert "planned work" in result
+        assert client.writes == [
+            (
+                "DELETE",
+                f"{KARMA_BASE}/proxy/alertmanager/eu-prod-1/api/v2/silence/{SILENCE_ID}",
+                None,
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_prefix_deletes_nothing(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id="abcdef12",
+            cluster="eu-prod-1",
+        )
+        assert "matches 2 silences" in result
+        assert client.writes == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("silence_id", ["short", "ffffffff-0000"])
+    async def test_short_or_unknown_id_deletes_nothing(self, monkeypatch, silence_id):
+        client = _SilenceClient(_silence_karma_data())
+        await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id=silence_id,
+            cluster="eu-prod-1",
+        )
+        assert client.writes == []
+
+    @pytest.mark.asyncio
+    async def test_full_id_is_deleted_even_if_karma_has_not_listed_it_yet(
+        self, monkeypatch
+    ):
+        new_id = "deadbeef-1111-2222-3333-444444444444"
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id=new_id,
+            cluster="eu-prod-1",
+        )
+
+        assert "Silence expired" in result
+        assert client.writes == [
+            (
+                "DELETE",
+                f"{KARMA_BASE}/proxy/alertmanager/eu-prod-1/api/v2/silence/{new_id}",
+                None,
+            )
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "silence_id", [f"  {SILENCE_ID.upper()} ", SILENCE_ID.upper()[:11]]
+    )
+    async def test_id_case_and_whitespace_are_ignored(self, monkeypatch, silence_id):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id=silence_id,
+            cluster="eu-prod-1",
+        )
+        assert "Silence expired" in result
+        assert client.writes == [
+            (
+                "DELETE",
+                f"{KARMA_BASE}/proxy/alertmanager/eu-prod-1/api/v2/silence/{SILENCE_ID}",
+                None,
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_36_char_non_uuid_needs_the_lookup(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id="abcdef12/1111/2222/3333/444444444444",
+            cluster="eu-prod-1",
+        )
+        assert "not found" in result
+        assert client.writes == []
+
+    @pytest.mark.asyncio
+    async def test_unknown_full_id_is_a_404_from_alertmanager(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data(), write_status=404)
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id="deadbeef-1111-2222-3333-444444444444",
+            cluster="eu-prod-1",
+        )
+        assert "Karma answered 404" in result and "Nothing was changed" in result
+
+    @pytest.mark.asyncio
+    async def test_unknown_prefix_mentions_that_karma_data_can_lag(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id="ffffffff",
+            cluster="eu-prod-1",
+        )
+        assert "can lag" in result
+        assert client.writes == []
+
+    @pytest.mark.asyncio
+    async def test_failure_says_nothing_was_changed(self, monkeypatch):
+        client = _SilenceClient(_silence_karma_data(), write_status=403)
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id=SILENCE_ID,
+            cluster="eu-prod-1",
+        )
+        assert "Karma answered 403" in result and "Nothing was changed" in result
+
+    @pytest.mark.asyncio
+    async def test_off_switch_does_nothing(self, monkeypatch):
+        monkeypatch.setenv("KARMA_SILENCE_WRITES", "off")
+        client = _SilenceClient(_silence_karma_data())
+        result = await _silence_call(
+            delete_silence,
+            client,
+            monkeypatch,
+            silence_id=SILENCE_ID,
+            cluster="eu-prod-1",
+        )
+        assert "disabled" in result and client.calls == []

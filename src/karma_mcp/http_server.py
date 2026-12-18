@@ -300,9 +300,27 @@ async def get_silences(cluster: str = "", label_name: str = "", label_value: str
         return MCPResponse(success=False, data="", error=str(e))
 
 
+def require_silence_writes() -> None:
+    """Refuse silence changes unless KARMA_SILENCE_WRITES=on.
+
+    This server has no authentication and listens on all interfaces, so unlike
+    the stdio server it only changes silences when explicitly told to.
+    """
+    if os.getenv("KARMA_SILENCE_WRITES", "").strip().lower() != "on":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Silence changes over HTTP are disabled. Set "
+                "KARMA_SILENCE_WRITES=on to allow them (this server has no "
+                "authentication)."
+            ),
+        )
+
+
 @app.post("/silences", response_model=MCPResponse)
 async def create_silence_endpoint(request: SilenceRequest):
-    """Create a new silence for specific alerts"""
+    """Create a new silence for specific alerts (needs KARMA_SILENCE_WRITES=on)"""
+    require_silence_writes()
     try:
         result = await create_silence(
             cluster=request.cluster,
@@ -319,7 +337,8 @@ async def create_silence_endpoint(request: SilenceRequest):
 
 @app.delete("/silences", response_model=MCPResponse)
 async def delete_silence_endpoint(request: DeleteSilenceRequest):
-    """Delete (expire) an existing silence"""
+    """Delete (expire) an existing silence (needs KARMA_SILENCE_WRITES=on)"""
+    require_silence_writes()
     try:
         result = await delete_silence(
             silence_id=request.silence_id, cluster=request.cluster

@@ -7,6 +7,8 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -1674,6 +1676,153 @@ async def list_silences(
         return f"Error connecting to Karma: {str(e)}"
 
 
+# Longest silence create_silence will set, so a mistyped duration cannot mute
+# an alert for months
+SILENCE_MAX_DURATION = timedelta(days=7)
+SILENCE_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+)
+SILENCE_WRITES_OFF = (
+    "Silence changes are disabled on this server (KARMA_SILENCE_WRITES=off). "
+    "Nothing was changed; use the Karma UI or Alertmanager instead."
+)
+
+
+def silence_writes_enabled() -> bool:
+    """Silence writes are attempted unless KARMA_SILENCE_WRITES=off."""
+    return os.getenv("KARMA_SILENCE_WRITES", "auto").strip().lower() != "off"
+
+
+def parse_silence_duration(duration: str) -> timedelta | str:
+    """Parse '30m', '2h' or '1d'. Returns an error message on bad input."""
+    match = re.fullmatch(r"(\d+)([mhd])", duration.strip().lower())
+    if not match:
+        return "Invalid duration format. Use format like '2h', '30m', or '1d'"
+    amount, unit = int(match.group(1)), match.group(2)
+    unit_name = {"m": "minutes", "h": "hours", "d": "days"}[unit]
+    try:
+        delta = timedelta(**{unit_name: amount})
+    except OverflowError:
+        delta = timedelta.max
+    if delta <= timedelta(0):
+        return "Duration must be greater than zero"
+    if delta > SILENCE_MAX_DURATION:
+        return (
+            f"Duration {duration} is longer than the maximum of "
+            f"{SILENCE_MAX_DURATION.days} days; use a shorter silence"
+        )
+    return delta
+
+
+def parse_silence_matchers(matchers: str) -> list[dict] | str:
+    """Parse 'key=value,key2=value2' into exact-match matchers.
+
+    A malformed part is an error rather than skipped: dropping a matcher would
+    make the silence cover more alerts than asked for.
+    """
+    parsed = []
+    for part in (p.strip() for p in matchers.split(",")):
+        if not part:
+            continue
+        key, sep, value = part.partition("=")
+        key, value = key.strip(), value.strip()
+        if (
+            not sep
+            or not key
+            or not value
+            or key.endswith(("!", "~"))
+            or (value.startswith("~"))
+        ):
+            return (
+                f"Invalid matcher '{part}'. Use 'key=value' pairs separated by "
+                "commas; only exact matches are supported"
+            )
+        parsed.append({"name": key, "value": value, "isRegex": False, "isEqual": True})
+    return parsed
+
+
+def find_alertmanager_upstream(upstreams: list, cluster: str):
+    """Pick the one Alertmanager upstream a silence change should go to.
+
+    Tries the upstream name, then its cluster, then a substring of either, and
+    stops at the first step that matches. Returns (upstream, None), or
+    (None, error) when nothing matches or the name is ambiguous (several
+    Alertmanagers can share one cluster name).
+    """
+    wanted = cluster.strip().lower()
+    if not wanted:
+        return None, "A cluster (Alertmanager name) is required"
+    steps = (
+        lambda u: u.get("name", "").lower() == wanted,
+        lambda u: u.get("cluster", "").lower() == wanted,
+        lambda u: (
+            wanted in u.get("name", "").lower()
+            or wanted in u.get("cluster", "").lower()
+        ),
+    )
+    for matches in steps:
+        found = [u for u in upstreams if matches(u)]
+        if len(found) == 1:
+            return found[0], None
+        if len(found) > 1:
+            names = ", ".join(sorted(u.get("name", "?") for u in found))
+            return None, (
+                f"'{cluster}' matches several Alertmanagers ({names}); "
+                "use the exact name of one of them"
+            )
+    return None, f"Could not find Alertmanager for cluster: {cluster}"
+
+
+def alertmanager_write_base(upstream: dict) -> tuple[str | None, str | None]:
+    """Return (base URL of the Alertmanager API through Karma, error).
+
+    Karma proxies each Alertmanager under a relative path (``uri``). Anything
+    else (an absolute URI, which means Karma's proxy is off, or a read-only
+    upstream) is not written to, and the reason is returned instead.
+    """
+    name = upstream.get("name", "unknown")
+    if upstream.get("readonly"):
+        return None, f"Alertmanager '{name}' is read-only in Karma"
+    uri = upstream.get("uri") or ""
+    parsed = urlparse(uri)
+    karma_root = KARMA_URL.rstrip("/") + "/"
+    base = urljoin(karma_root, uri)
+    # Only a path below KARMA_URL is Karma's proxy; '..', an absolute path, a
+    # query or a fragment would send the write somewhere else
+    if (
+        not uri
+        or parsed.scheme
+        or parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.startswith("/")
+        or ".." in parsed.path.split("/")
+        or not base.startswith(karma_root)
+        or not base[len(karma_root) :].strip("/")
+    ):
+        return None, (
+            f"Karma does not proxy Alertmanager '{name}' (uri: {uri or 'none'}), "
+            "so the change cannot be made through it. Use the Karma UI or "
+            "Alertmanager directly."
+        )
+    return base.rstrip("/"), None
+
+
+def silence_write_failure(response: httpx.Response, action: str) -> str:
+    """Explain a failed silence request. Nothing was changed."""
+    code = response.status_code
+    if code in (401, 403):
+        reason = "not permitted (authentication or write access is required)"
+    elif code in (404, 405):
+        reason = (
+            "rejected because the endpoint is not available; Karma's proxy may "
+            "be disabled or the silence does not exist"
+        )
+    else:
+        reason = f"failed: {response.text[:200]}"
+    return f"Could not {action}: Karma answered {code}, {reason}. Nothing was changed."
+
+
 @mcp.tool()
 async def create_silence(
     cluster: str,
@@ -1684,18 +1833,34 @@ async def create_silence(
 ) -> str:
     """Create a new silence for specific alerts
 
+    The silence is created in the Alertmanager through Karma's proxy. If that
+    is not possible (read-only, no proxy, no write access) an error says why
+    and nothing is created. Set KARMA_SILENCE_WRITES=off to disable writes.
+
     Args:
-        cluster: Target cluster name (e.g., 'teddy-prod')
+        cluster: Alertmanager name or cluster (e.g., 'eu-prod-1'). Must
+            match exactly one Alertmanager.
         alertname: Name of the alert to silence
-        duration: Duration of silence (e.g., '2h', '30m', '1d')
+        duration: Duration of silence ('30m', '2h' or '1d'; at most 7 days)
         comment: Comment explaining why the alert is being silenced
-        matchers: Additional matchers in format 'key=value,key2=value2' (optional)
+        matchers: Additional exact matchers as 'key=value,key2=value2' (optional)
 
     Returns:
-        Silence creation result with silence ID
+        The created silence ID, or the reason nothing was created
     """
+    if not silence_writes_enabled():
+        return SILENCE_WRITES_OFF
+    if not alertname.strip():
+        return "An alertname is required"
+
+    delta = parse_silence_duration(duration)
+    if isinstance(delta, str):
+        return delta
+    extra_matchers = parse_silence_matchers(matchers)
+    if isinstance(extra_matchers, str):
+        return extra_matchers
+
     try:
-        # First, get the Alertmanager URL for this cluster
         async with karma_client() as client:
             response = await client.post(
                 f"{KARMA_URL}/alerts.json",
@@ -1703,100 +1868,74 @@ async def create_silence(
                 headers={"Content-Type": "application/json"},
                 timeout=10.0,
             )
-
             if response.status_code != 200:
                 return (
                     f"Error fetching cluster information: code {response.status_code}"
                 )
 
-            data = response.json()
-            upstreams = data.get("upstreams", {}).get("instances", [])
+            upstreams = response.json().get("upstreams", {}).get("instances", [])
+            upstream, error = find_alertmanager_upstream(upstreams, cluster)
+            if error:
+                return error
+            base, error = alertmanager_write_base(upstream)
+            if error:
+                return error
 
-            # Find the Alertmanager for this cluster
-            alertmanager_url = None
-            for upstream in upstreams:
-                if cluster.lower() in upstream.get("cluster", "").lower():
-                    # For now, we'll need to use the publicURI
-                    # In production, you might need to handle authentication
-                    alertmanager_url = upstream.get("publicURI")
-                    break
-
-            if not alertmanager_url:
-                return f"Could not find Alertmanager for cluster: {cluster}"
-
-            # Parse duration
-            import re
-            from datetime import datetime, timedelta
-
-            # Parse duration string (e.g., '2h', '30m', '1d')
-            duration_match = re.match(r"(\d+)([hdm])", duration.lower())
-            if not duration_match:
-                return "Invalid duration format. Use format like '2h', '30m', or '1d'"
-
-            amount = int(duration_match.group(1))
-            unit = duration_match.group(2)
-
-            if unit == "h":
-                delta = timedelta(hours=amount)
-            elif unit == "m":
-                delta = timedelta(minutes=amount)
-            elif unit == "d":
-                delta = timedelta(days=amount)
-            else:
-                return f"Unsupported time unit: {unit}"
-
-            starts_at = datetime.utcnow()
+            starts_at = datetime.now(UTC)
             ends_at = starts_at + delta
-
-            # Build matchers
-            silence_matchers = [
-                {
-                    "name": "alertname",
-                    "value": alertname,
-                    "isRegex": False,
-                    "isEqual": True,
-                }
-            ]
-
-            # Add additional matchers if provided
-            if matchers:
-                for matcher_str in matchers.split(","):
-                    if "=" in matcher_str:
-                        key, value = matcher_str.split("=", 1)
-                        silence_matchers.append(
-                            {
-                                "name": key.strip(),
-                                "value": value.strip(),
-                                "isRegex": False,
-                                "isEqual": True,
-                            }
-                        )
-
-            # Create silence request
-            {
-                "matchers": silence_matchers,
-                "startsAt": starts_at.isoformat() + "Z",
-                "endsAt": ends_at.isoformat() + "Z",
+            silence = {
+                "matchers": [
+                    {
+                        "name": "alertname",
+                        "value": alertname.strip(),
+                        "isRegex": False,
+                        "isEqual": True,
+                    },
+                    *extra_matchers,
+                ],
+                "startsAt": starts_at.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "endsAt": ends_at.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                 "createdBy": "karma-mcp",
                 "comment": comment,
             }
 
-            # Note: Actually creating the silence requires direct Alertmanager API access
-            # which may need authentication. This is a placeholder for the actual implementation
-            return f"""
-⚠️ Silence Creation Request Prepared:
+            try:
+                response = await client.post(
+                    f"{base}/api/v2/silences",
+                    json=silence,
+                    headers={"Content-Type": "application/json"},
+                    timeout=10.0,
+                )
+            except httpx.HTTPError as e:
+                return (
+                    f"No answer from Karma when creating the silence "
+                    f"({type(e).__name__}: {e}). It may or may not have been "
+                    "created; check with list_silences before retrying."
+                )
+            if response.status_code not in (200, 201):
+                return silence_write_failure(response, "create the silence")
 
-📍 Cluster: {cluster}
-🔕 Alert: {alertname}
-⏱️ Duration: {duration} (until {ends_at.strftime("%Y-%m-%d %H:%M UTC")})
-💬 Comment: {comment}
-🏷️ Matchers: {len(silence_matchers)} configured
+            try:
+                silence_id = response.json().get("silenceID")
+            except (ValueError, AttributeError):
+                silence_id = None
+            if not silence_id or not isinstance(silence_id, str):
+                return (
+                    f"Karma answered {response.status_code} but without a "
+                    "silence ID, so it is unclear whether the silence was "
+                    "created; check with list_silences or the Karma UI. "
+                    f"Answer: {response.text[:200]}"
+                )
 
-Note: Direct Alertmanager API integration is required to complete this action.
-The Alertmanager endpoint would be: {alertmanager_url}/api/v2/silences
-
-To manually create this silence, you can use the Karma UI or Alertmanager API directly.
-"""
+            return (
+                f"✅ Silence created in {upstream.get('name', cluster)}\n\n"
+                f"🔕 Alert: {alertname.strip()}\n"
+                f"🏷️ Matchers: {len(silence['matchers'])}\n"
+                f"⏱️ Until: {ends_at.strftime('%Y-%m-%d %H:%M UTC')} ({duration})\n"
+                f"💬 Comment: {comment}\n"
+                f"🆔 Silence ID: {silence_id}\n\n"
+                "Use delete_silence to expire it early."
+            )
 
     except Exception as e:
         return f"Error creating silence: {str(e)}"
@@ -1806,15 +1945,25 @@ To manually create this silence, you can use the Karma UI or Alertmanager API di
 async def delete_silence(silence_id: str, cluster: str) -> str:
     """Delete (expire) an existing silence
 
+    The silence is expired in the Alertmanager through Karma's proxy. If that
+    is not possible (read-only, no proxy, no write access) an error says why
+    and nothing is changed. Set KARMA_SILENCE_WRITES=off to disable writes.
+
     Args:
-        silence_id: ID of the silence to delete
-        cluster: Cluster where the silence exists
+        silence_id: ID of the silence to delete. The first 8 characters, as
+            shown by list_silences, are enough if they identify one silence.
+        cluster: Alertmanager name or cluster where the silence exists
 
     Returns:
         Deletion result
     """
+    if not silence_writes_enabled():
+        return SILENCE_WRITES_OFF
+    silence_id = silence_id.strip()
+    if len(silence_id) < 8:
+        return "silence_id must be at least 8 characters (see list_silences)"
+
     try:
-        # First verify the silence exists
         async with karma_client() as client:
             response = await client.post(
                 f"{KARMA_URL}/alerts.json",
@@ -1822,40 +1971,69 @@ async def delete_silence(silence_id: str, cluster: str) -> str:
                 headers={"Content-Type": "application/json"},
                 timeout=10.0,
             )
-
             if response.status_code != 200:
                 return (
                     f"Error fetching silence information: code {response.status_code}"
                 )
 
             data = response.json()
-            silences = data.get("silences", {}).get(cluster, {})
+            upstreams = data.get("upstreams", {}).get("instances", [])
+            upstream, error = find_alertmanager_upstream(upstreams, cluster)
+            if error:
+                return error
+            base, error = alertmanager_write_base(upstream)
+            if error:
+                return error
 
-            if silence_id not in silences:
-                # Try to find with partial match
-                found = False
-                for sid in silences:
-                    if silence_id in sid:
-                        silence_id = sid
-                        found = True
-                        break
+            silences = data.get("silences", {}).get(upstream.get("cluster", ""), {})
+            if SILENCE_UUID.fullmatch(silence_id):
+                # A full ID needs no lookup. Karma's alerts.json can lag a few
+                # seconds behind Alertmanager (and may be cached), so a silence
+                # created a moment ago may be missing there; Alertmanager
+                # answers 404 if it really does not exist.
+                full_id = silence_id.lower()
+                silence_info = silences.get(full_id, {})
+            else:
+                candidates = [
+                    sid
+                    for sid in silences
+                    if sid.lower().startswith(silence_id.lower())
+                ]
+                if not candidates:
+                    return (
+                        f"Silence ID {silence_id} not found in "
+                        f"{upstream.get('name', cluster)}. Karma's data can lag a "
+                        "few seconds behind Alertmanager; a full ID is looked up "
+                        "directly."
+                    )
+                if len(candidates) > 1:
+                    return (
+                        f"Silence ID {silence_id} matches {len(candidates)} "
+                        "silences; give more characters of the ID"
+                    )
+                full_id = candidates[0]
+                silence_info = silences[full_id]
 
-                if not found:
-                    return f"Silence ID {silence_id} not found in cluster {cluster}"
+            try:
+                response = await client.delete(
+                    f"{base}/api/v2/silence/{quote(full_id, safe='')}",
+                    timeout=10.0,
+                )
+            except httpx.HTTPError as e:
+                return (
+                    f"No answer from Karma when expiring silence {full_id} "
+                    f"({type(e).__name__}: {e}). It may or may not have been "
+                    "expired; check with list_silences."
+                )
+            if response.status_code not in (200, 204):
+                return silence_write_failure(response, "expire the silence")
 
-            silence_info = silences.get(silence_id, {})
-
-            return f"""
-⚠️ Silence Deletion Request:
-
-🔕 Silence ID: {silence_id}
-📍 Cluster: {cluster}
-💬 Original comment: {silence_info.get("comment", "N/A")}
-👤 Created by: {silence_info.get("createdBy", "unknown")}
-
-Note: Direct Alertmanager API integration is required to complete this deletion.
-To manually delete this silence, use the Karma UI or Alertmanager API directly.
-"""
+            return (
+                f"✅ Silence expired in {upstream.get('name', cluster)}\n\n"
+                f"🆔 Silence ID: {full_id}\n"
+                f"💬 Original comment: {silence_info.get('comment', 'N/A')}\n"
+                f"👤 Created by: {silence_info.get('createdBy', 'unknown')}"
+            )
 
     except Exception as e:
         return f"Error deleting silence: {str(e)}"

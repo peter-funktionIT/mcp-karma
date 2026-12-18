@@ -74,6 +74,9 @@ config:
   karmaUrl: "http://karma:8080"
   # Log level: DEBUG, INFO, WARNING, ERROR
   logLevel: "INFO"
+  # Let the HTTP API create and expire silences through Karma (POST/DELETE
+  # /silences). The server has no authentication, so this is off unless "on".
+  silenceWrites: "off"
 
 # Health check configuration
 healthCheck:

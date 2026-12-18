@@ -755,6 +755,46 @@ class TestLabelFilterOverHttp:
             client.get("/silences")
             mock_silences.assert_called_once_with("")
 
+    @pytest.mark.parametrize("value", [None, "", "auto", "off", "yes"])
+    def test_rest_silence_writes_are_refused_unless_on(self, monkeypatch, value):
+        if value is None:
+            monkeypatch.delenv("KARMA_SILENCE_WRITES", raising=False)
+        else:
+            monkeypatch.setenv("KARMA_SILENCE_WRITES", value)
+        client = TestClient(app)
+
+        with (
+            patch("karma_mcp.http_server.create_silence") as create,
+            patch("karma_mcp.http_server.delete_silence") as delete,
+        ):
+            created = client.post("/silences", json={"cluster": "c1", "alertname": "A"})
+            deleted = client.request(
+                "DELETE", "/silences", json={"silence_id": "x" * 36, "cluster": "c1"}
+            )
+
+        assert created.status_code == 403 and deleted.status_code == 403
+        assert "KARMA_SILENCE_WRITES=on" in created.json()["detail"]
+        create.assert_not_called()
+        delete.assert_not_called()
+
+    def test_rest_silence_writes_work_when_on(self, monkeypatch):
+        monkeypatch.setenv("KARMA_SILENCE_WRITES", "on")
+        client = TestClient(app)
+
+        with (
+            patch("karma_mcp.http_server.create_silence") as create,
+            patch("karma_mcp.http_server.delete_silence") as delete,
+        ):
+            create.return_value = "created"
+            delete.return_value = "expired"
+            created = client.post("/silences", json={"cluster": "c1", "alertname": "A"})
+            deleted = client.request(
+                "DELETE", "/silences", json={"silence_id": "x" * 36, "cluster": "c1"}
+            )
+
+        assert created.json() == {"success": True, "data": "created", "error": None}
+        assert deleted.json() == {"success": True, "data": "expired", "error": None}
+
     def test_rest_silences_rejects_half_a_filter(self):
         client = TestClient(app)
 
